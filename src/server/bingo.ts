@@ -3,6 +3,7 @@ import { TILE_VALIDATORS, type BingoEvent } from './tiles';
 import { runPacing, type TileTrigger } from './pacing';
 import { appendBingoEvent, runBatchValidation, evaluateEvents } from './validator';
 import { readSetting, writeSetting } from './settings';
+import { CARD_TTL_SECS, gameTtl, expireRetainedKey, setRetainedValue, startCurrentGame, extendActiveGameRetention, isSupportedRoundDuration, type CurrentGame } from './game-retention';
 import type { OnCommentCreateRequest, OnPostSubmitRequest, OnPostReportRequest, OnModActionRequest, OnCommentReportRequest } from '@devvit/web/shared';
 import {
   getSimulationData,
@@ -39,7 +40,6 @@ const TILE_POOL: TileDefinition[] = TILE_VALIDATORS.map(({ label, displayName, g
   gameDescription: gameDescription ?? '',
   valueKey,
 }));
-const GAME_TTL_SECS = 60 * 60 * 24 * 8;
 
 // ─── Card generation ──────────────────────────────────────────────────────────
 
@@ -203,8 +203,8 @@ async function getAnnouncedForGoal(gameId: string, goalType: string): Promise<st
 async function addAnnouncedForGoal(gameId: string, goalType: string, userId: string): Promise<void> {
   const announced = await getAnnouncedForGoal(gameId, goalType);
   announced.push(userId);
-  await redis.set(`bot:bingo:game:${gameId}:announced-goals:${goalType}`, JSON.stringify(announced));
-  await redis.expire(`bot:bingo:game:${gameId}:announced-goals:${goalType}`, GAME_TTL_SECS);
+  await setRetainedValue(`bot:bingo:game:${gameId}:announced-goals:${goalType}`,
+    JSON.stringify(announced), await gameTtl(gameId));
 }
 
 async function announceWinners(gameId: string): Promise<void> {
@@ -242,8 +242,7 @@ async function announceWinners(gameId: string): Promise<void> {
       let message: string;
       if (isFirstWinner) {
         message = firstWinnerTemplate.replace('{userId}', username ?? userId);
-        await redis.set(`bot:bingo:game:${gameId}:won`, '1');
-        await redis.expire(`bot:bingo:game:${gameId}:won`, GAME_TTL_SECS);
+        await setRetainedValue(`bot:bingo:game:${gameId}:won`, '1', await gameTtl(gameId));
       } else {
         message = bingoTemplate.replace('{userId}', username ?? userId);
       }
@@ -300,7 +299,7 @@ export async function capturePostEvent(event: OnPostSubmitRequest): Promise<void
     if (!postId || postId === gameId) return;
     await tagPostWithGame(postId, gameId);
     await redis.hSet(`bot:bingo:game:${gameId}:posts`, { [postId]: '1' });
-    await redis.expire(`bot:bingo:game:${gameId}:posts`, GAME_TTL_SECS);
+    await expireRetainedKey(`bot:bingo:game:${gameId}:posts`, await gameTtl(gameId));
     await appendBingoEvent(gameId, {
       type: 'post_submit',
       ts: Date.now(),
@@ -402,10 +401,10 @@ export async function getBingoState(c: { req: { query: (k: string) => string | u
   let squares: Square[] = stored ? JSON.parse(stored) : generateCard();
 
   if (!stored) {
-    await redis.set(key, JSON.stringify(squares));
-    await redis.expire(key, 60 * 60 * 24 * 14);
+    const ttl = await gameTtl(gameId, CARD_TTL_SECS);
+    await setRetainedValue(key, JSON.stringify(squares), ttl);
     await redis.hSet(`bot:bingo:game:${gameId}:users`, { [userId]: '1' });
-    await redis.expire(`bot:bingo:game:${gameId}:users`, 60 * 60 * 24 * 14);
+    await expireRetainedKey(`bot:bingo:game:${gameId}:users`, ttl);
   }
 
   let username: string | undefined;
@@ -480,10 +479,7 @@ export async function createBingoPost(c: { json: (v: unknown, s?: number) => Res
       entry: 'default',
     });
     const gameId = post.id;
-    await redis.set('bot:bingo:current-game', JSON.stringify({ gameId, startedAt: Date.now() }));
-    await redis.expire('bot:bingo:current-game', GAME_TTL_SECS);
-    await redis.set(`bot:bingo:game:${gameId}:won`, '0');
-    await redis.expire(`bot:bingo:game:${gameId}:won`, GAME_TTL_SECS);
+    await startCurrentGame(gameId, await readSetting('bingoRoundDurationDays', 0));
     return c.json({ showToast: { text: 'Bingo post created!', appearance: 'success' } });
   } catch (error) {
     console.error('Failed to create bingo post:', error);
@@ -491,26 +487,27 @@ export async function createBingoPost(c: { json: (v: unknown, s?: number) => Res
   }
 }
 
-async function resetCurrentGame(): Promise<void> {
+async function resetCurrentGame(roundDurationDays: number): Promise<void> {
   const newGameId = `bingo-round-${Date.now()}`;
-  await redis.set('bot:bingo:current-game', JSON.stringify({ gameId: newGameId, startedAt: Date.now() }));
-  await redis.expire('bot:bingo:current-game', GAME_TTL_SECS);
-  await redis.set(`bot:bingo:game:${newGameId}:won`, '0');
-  await redis.expire(`bot:bingo:game:${newGameId}:won`, GAME_TTL_SECS);
+  await startCurrentGame(newGameId, roundDurationDays);
 }
 
 export async function bingoSchedulerRun(c: { json: (v: unknown, s?: number) => Response }): Promise<Response> {
   try {
     const raw = await redis.get('bot:bingo:current-game');
     if (!raw) return c.json({ status: 'no active game' });
-    const { gameId, startedAt } = JSON.parse(raw) as { gameId: string; startedAt: number };
+    const game = JSON.parse(raw) as CurrentGame;
+    const { gameId, startedAt } = game;
 
     const roundDurationDays = await readSetting('bingoRoundDurationDays', 0);
-    if (roundDurationDays > 0 && Date.now() - startedAt > roundDurationDays * 24 * 60 * 60 * 1000) {
-      await resetCurrentGame();
+    if (isSupportedRoundDuration(roundDurationDays) && roundDurationDays > 0
+        && Date.now() - startedAt > roundDurationDays * 24 * 60 * 60 * 1000) {
+      await resetCurrentGame(roundDurationDays);
       return c.json({ status: 'round reset' });
     }
 
+    // Also migrates an existing active game from the legacy fixed TTL.
+    await extendActiveGameRetention(game, roundDurationDays);
     await runBatchValidation(gameId);
     await announceWinners(gameId);
     return c.json({ status: 'ok' });
@@ -538,6 +535,10 @@ export async function postBingoSettings(c: { req: { json: <T>() => Promise<T> };
     roundDurationDays?: number; runBatchNow?: boolean;
   }>();
 
+  if (body.roundDurationDays !== undefined && !isSupportedRoundDuration(body.roundDurationDays)) {
+    return c.json({ error: 'Round duration must be a finite, nonnegative number within Redis expiry limits.' }, 400);
+  }
+
   if (body.firstWinnerMessage) await writeSetting('bingoFirstWinnerMessage', body.firstWinnerMessage);
   if (body.bingoMessage) await writeSetting('bingoBingoMessage', body.bingoMessage);
   if (body.fullCardMessage) await writeSetting('bingoFullCardMessage', body.fullCardMessage);
@@ -545,7 +546,10 @@ export async function postBingoSettings(c: { req: { json: <T>() => Promise<T> };
 
   const messages: string[] = ['Settings saved.'];
   const gameRaw = await redis.get('bot:bingo:current-game');
-  const activeGame = gameRaw ? (JSON.parse(gameRaw) as { gameId: string }) : null;
+  const activeGame = gameRaw ? (JSON.parse(gameRaw) as CurrentGame) : null;
+  if (activeGame && body.roundDurationDays !== undefined) {
+    await extendActiveGameRetention(activeGame, body.roundDurationDays);
+  }
 
   if (body.runBatchNow) {
     if (!activeGame) messages.push('No active game to validate.');
