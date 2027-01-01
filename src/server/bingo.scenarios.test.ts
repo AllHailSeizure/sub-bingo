@@ -5,6 +5,8 @@
 import { describe, expect } from 'vitest';
 import { redis } from '@devvit/web/server';
 import { createApp } from './app';
+import { extendActiveGameRetention, type CurrentGame } from './game-retention';
+import { appendBingoEvent } from './validator';
 import { createModTest, expectAllEndpointsCovered, type ScenarioRunner } from './test-harness';
 
 const test = createModTest({ appFactory: createApp });
@@ -157,6 +159,129 @@ describe('scheduler: bingo-batch-check (hourly cron)', () => {
     expect(world.commentsOn(gameId as `t3_${string}`)).toHaveLength(1);
   });
 
+  test('an eight-day round survives the deadline and resets again next round', async ({
+    world, runner, clock,
+  }) => {
+    clock.set('2026-11-25T00:00:00Z');
+    world.mod('modsy');
+    await runner.as('modsy').postJson('/api/bingo/settings', { roundDurationDays: 8 });
+    const { gameId } = await startGame(runner, world);
+
+    clock.advance('8d');
+    expect((await currentGame())?.gameId).toBe(gameId);
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'ok' });
+    clock.advance('1h');
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'round reset' });
+    const next = (await currentGame())!.gameId;
+    expect(next).not.toBe(gameId);
+    clock.advance('8d1h');
+    expect((await currentGame())?.gameId).toBe(next);
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'round reset' });
+    expect((await currentGame())?.gameId).not.toBe(next);
+    clock.advance('9d');
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'no active game' });
+  });
+
+  test('extending an existing game keeps its round data until the new reset', async ({
+    world, runner, clock,
+  }) => {
+    clock.set('2026-11-25T00:00:00Z');
+    const { gameId } = await startGame(runner, world);
+    const participant = world.user('carol');
+    const cardResponse = await createApp().request(
+      `/api/bingo/state?postId=${gameId}&userId=${participant.id}`,
+    );
+    expect(cardResponse.status).toBe(200);
+    const cardKey = `bot:bingo:card:${gameId}:${participant.id}`;
+    const originalCard = await redis.get(cardKey);
+    expect(originalCard).toBeTruthy();
+
+    const post = await runner.userPosts('alice', {
+      id: 't3_round_data', title: 'Resonance is my theory', selftext: 'Resonance',
+    });
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'ok' });
+    const prefix = `bot:bingo:game:${gameId}`;
+    const firstTrigger = await redis.get(`${prefix}:triggered-at:resonance-drop`);
+    expect(await redis.get(`${prefix}:value:resonance-drop`)).toBe('1');
+    expect(firstTrigger).toBeTruthy();
+
+    clock.advance('3d');
+    await runner.as('modsy').postJson('/api/bingo/settings', { roundDurationDays: 16 });
+    clock.advance('12d23h');
+    expect((await currentGame())?.gameId).toBe(gameId);
+    expect(await redis.get(cardKey)).toBe(originalCard);
+    expect(await redis.hGet(`${prefix}:users`, participant.id)).toBe('1');
+    expect(await redis.hGet(`${prefix}:posts`, post.id)).toBe('1');
+    expect(await redis.get(`${prefix}:value:resonance-drop`)).toBe('1');
+    expect(await redis.get(`${prefix}:triggered-at:resonance-drop`)).toBe(firstTrigger);
+    expect(await redis.get(`${prefix}:won`)).toBe('0');
+    expect(await events(gameId)).toHaveLength(1);
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'ok' });
+    clock.advance('2h');
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'round reset' });
+    expect((await currentGame())?.gameId).not.toBe(gameId);
+  });
+
+  test('migrates an existing long round without reviving missing state', async ({ world, runner, clock }) => {
+    clock.set('2026-11-25T00:00:00Z');
+    const { gameId } = await startGame(runner, world);
+    // Legacy game record lacks retention metadata.
+    await redis.set('bot:bingo:current-game', JSON.stringify({ gameId, startedAt: Date.now() }));
+    await redis.expire('bot:bingo:current-game', 8 * 86400);
+    await redis.set('settings:bingoRoundDurationDays', '12');
+    clock.advance('7d');
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'ok' });
+    expect(await redis.get(`bot:bingo:game:${gameId}:announced-goals:bingo`)).toBeUndefined();
+    clock.advance('5d1h');
+    expect(await redis.get(`bot:bingo:game:${gameId}:won`)).toBe('0');
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'round reset' });
+  });
+
+  test('shortening duration and stale writes do not shorten already granted expiry', async ({ world, runner, clock }) => {
+    clock.set('2026-11-25T00:00:00Z');
+    world.mod('modsy');
+    await runner.as('modsy').postJson('/api/bingo/settings', { roundDurationDays: 30 });
+    const { gameId } = await startGame(runner, world);
+    const game = JSON.parse((await redis.get('bot:bingo:current-game'))!) as CurrentGame;
+    await runner.userPosts('alice', { title: 'Long game post' });
+    const eventKey = `bot:bingo:game:${gameId}:events`;
+    const expiry = await redis.expireTime(eventKey);
+    const pointerExpiry = await redis.expireTime('bot:bingo:current-game');
+    await runner.as('modsy').postJson('/api/bingo/settings', { roundDurationDays: 1 });
+    expect(await redis.expireTime('bot:bingo:current-game')).toBe(pointerExpiry);
+    expect(await redis.expireTime(eventKey)).toBe(expiry);
+    clock.advance('1d1h');
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'round reset' });
+    const current = await currentGame();
+    await extendActiveGameRetention(game, 40);
+    expect(await currentGame()).toEqual(current);
+    await appendBingoEvent(gameId, { type: 'post_submit', ts: Date.now(), postId: 't3_stale' });
+    expect(await redis.expireTime(eventKey)).toBe(expiry);
+  });
+
+  test('rejects unsupported duration before writing settings', async ({ world, runner }) => {
+    world.mod('modsy');
+    const maxDays = (2 ** 31 - 1) / 86400 - 1;
+    expect((await runner.as('modsy').request('/api/bingo/settings', { roundDurationDays: maxDays })).status).toBe(200);
+    const original = await redis.get('settings:bingoRoundDurationDays');
+    for (const value of [-1, '8', null, maxDays + 1 / 86400, 1e100]) {
+      const res = await runner.as('modsy').request('/api/bingo/settings', { roundDurationDays: value });
+      expect(res.status).toBe(400);
+      expect(await redis.get('settings:bingoRoundDurationDays')).toBe(original);
+    }
+  });
+
+  test('a round with automatic reset disabled retains the original expiry', async ({
+    world, runner, clock,
+  }) => {
+    clock.set('2026-11-25T00:00:00Z');
+    const { gameId } = await startGame(runner, world);
+    clock.advance('7d23h');
+    expect((await currentGame())?.gameId).toBe(gameId);
+    clock.advance('1h');
+    expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'no active game' });
+  });
+
   test('resets the round once bingoRoundDurationDays has passed', async ({
     world,
     runner,
@@ -170,8 +295,7 @@ describe('scheduler: bingo-batch-check (hourly cron)', () => {
     expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'round reset' });
     expect((await currentGame())?.gameId).not.toBe(gameId);
 
-    // The game key has an 8-day TTL, so a round longer than that just expires
-    // ("no active game") instead of resetting.
+    // Without a scheduler run, the usual 8-day retention still expires.
     clock.advance('8d');
     expect(await runner.runTask('bingo-batch-check')).toEqual({ status: 'no active game' });
   });
