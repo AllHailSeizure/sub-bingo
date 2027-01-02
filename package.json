@@ -17,21 +17,21 @@
     "harness:check": "node scripts/sync-test-harness.mjs --check"
   },
   "dependencies": {
-    "@devvit/web": "0.15.6",
+    "@devvit/web": "0.15.9",
     "@hono/node-server": "^2.0.0",
     "hono": "^4.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@devvit/shared-types": "0.15.6",
-    "@devvit/start": "0.15.6",
-    "@devvit/test": "0.15.6",
+    "@devvit/shared-types": "0.15.9",
+    "@devvit/start": "0.15.9",
+    "@devvit/test": "0.15.9",
     "@types/node": "^24.0.0",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
-    "devvit": "0.15.6",
+    "devvit": "0.15.9",
     "esbuild": "^0.28.0",
     "eslint": "^10.4.0",
     "eslint-config-prettier": "^10.1.8",
